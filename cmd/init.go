@@ -5,6 +5,8 @@ package cmd
 
 import (
 	"dotloom/internal/manifest"
+	"dotloom/internal/settings"
+	"errors"
 	"fmt"
 	"github.com/go-git/go-git/v5"
 	"github.com/spf13/cobra"
@@ -16,67 +18,77 @@ import (
 // initCmd represents the init command
 var initCmd = &cobra.Command{
 	Use:   "init",
-	Short: "Initalize a new dotfiles repository",
-	Long: `Initalize a new dotfiles repository, complete with git structure and
-	manifest TOML files for management of deployments. Sets read-only status to 
+	Short: "Initialize a new dotfiles repository",
+	Long: `Initialize a new dotfiles repository, complete with git structure and
+	manifest TOML files for management of deployments. Sets read-only status to
 	the commit history file.`,
-	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Println("init called")
-
-		// Get the dotfile location
+	RunE: func(cmd *cobra.Command, args []string) error {
+		// Resolve the repository location: --location flag, $DOTLOOM_HOME,
+		// saved settings, then the default.
 		flagArg, err := cmd.Flags().GetString("location")
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 
-		// Get the home directory location
-		homeDir, err := os.UserHomeDir()
+		repoDir, err := settings.RepoDir(flagArg)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 
-		repoDir := filepath.Join(homeDir, flagArg)
-
-		if flagArg != "." {
-			if filepath.IsAbs(flagArg) {
-				repoDir = flagArg
-			} else {
-				repoDir = filepath.Join(homeDir, flagArg)
-			}
+		if err := buildRepo(repoDir); err != nil {
+			return err
 		}
 
-		buildRepo(repoDir)
-		createFiles(repoDir)
+		if err := createFiles(repoDir); err != nil {
+			return err
+		}
 
+		// Persist the location so later commands can find the repo without
+		// repeating --location.
+		s := &settings.Settings{Location: repoDir}
+		if err := s.Save(); err != nil {
+			return err
+		}
+
+		cfgDir, err := settings.ConfigDir()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Initialized dotfiles repository at %s\n", repoDir)
+		fmt.Printf("Saved location to %s\n", filepath.Join(cfgDir, "settings.toml"))
+		return nil
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(initCmd)
-	initCmd.Flags().StringP("location", "l", "dotfiles", "Change the default location of the dotfile repo")
+	initCmd.Flags().StringP("location", "l", "", "Location of the dotfiles repo (default: ~/dotfiles)")
 }
 
-func buildRepo(repoDir string) string {
-
-	os.MkdirAll(repoDir, 0755)
-	_, err := git.PlainInit(repoDir, false)
-	if err != nil {
-		log.Fatal(err)
+func buildRepo(repoDir string) error {
+	if err := os.MkdirAll(repoDir, 0755); err != nil {
+		return fmt.Errorf("could not create repo directory: %w", err)
 	}
-	return "Success"
+	if _, err := git.PlainInit(repoDir, false); err != nil {
+		if errors.Is(err, git.ErrRepositoryAlreadyExists) {
+			log.Printf("Repository already exists at %s", repoDir)
+		} else {
+			return fmt.Errorf("could not initialize repository: %w", err)
+		}
+	}
+	return nil
 }
 
-func createFiles(repoDir string) string {
-
+func createFiles(repoDir string) error {
 	pkgs := &manifest.Config{Package: map[string]manifest.Package{}}
 	if err := manifest.SavePackages(repoDir, pkgs); err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("could not write package manifest: %w", err)
 	}
 
 	history := &manifest.History{Deployments: []manifest.Deployment{{Version: 1}}}
 	if err := manifest.SaveHistory(repoDir, history); err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("could not write commit history: %w", err)
 	}
 
-	return "Success"
+	return nil
 }
