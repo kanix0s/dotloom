@@ -8,7 +8,9 @@
 package manifest
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -72,7 +74,42 @@ func SavePackages(repoDir string, cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("encode package manifest: %w", err)
 	}
-	return writeManifest(filepath.Join(repoDir, packagesFileName), data)
+	return replacePackageManifest(filepath.Join(repoDir, packagesFileName), data)
+}
+
+func replacePackageManifest(path string, data []byte) error {
+	mode := fs.FileMode(0o644)
+	info, err := os.Lstat(path)
+	if err == nil {
+		// Preserve the existing write behavior for callers using a symlink.
+		if info.Mode()&os.ModeSymlink != 0 {
+			return writeManifest(path, data)
+		}
+		mode = info.Mode().Perm()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("inspect %s: %w", path, err)
+	}
+
+	temp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	if err != nil {
+		return fmt.Errorf("create temporary manifest for %s: %w", path, err)
+	}
+	defer os.Remove(temp.Name())
+	defer temp.Close()
+
+	if _, err := temp.Write(data); err != nil {
+		return fmt.Errorf("write temporary manifest for %s: %w", path, err)
+	}
+	if err := temp.Chmod(mode); err != nil {
+		return fmt.Errorf("set manifest permissions for %s: %w", path, err)
+	}
+	if err := temp.Close(); err != nil {
+		return fmt.Errorf("close temporary manifest for %s: %w", path, err)
+	}
+	if err := os.Rename(temp.Name(), path); err != nil {
+		return fmt.Errorf("replace %s: %w", path, err)
+	}
+	return nil
 }
 
 // LoadHistory reads and decodes the deployment history in repoDir.
