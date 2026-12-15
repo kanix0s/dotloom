@@ -4,8 +4,6 @@ Copyright © 2026 NAME HERE <EMAIL ADDRESS>
 package cmd
 
 import (
-	"dotloom/internal/manifest"
-	"dotloom/internal/settings"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,7 +13,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/go-git/go-git/v5"
+	"dotloom/internal/manifest"
+	"dotloom/internal/repository"
+	"dotloom/internal/settings"
+
 	"github.com/spf13/cobra"
 )
 
@@ -23,7 +24,8 @@ var removeCmd = &cobra.Command{
 	Use:   "remove <package> [<package> ...]",
 	Short: "Remove packages from the dotfiles repository",
 	Long: `Remove named packages from the manifest and delete their repository copies.
-Stage the manifest and file deletions for review and commit. System targets are untouched.`,
+Stage the manifest and file deletions for review. System targets are untouched
+until you run sync to pin the removal and apply to deploy it.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: runRemove,
 }
@@ -33,13 +35,14 @@ func runRemove(cmd *cobra.Command, names []string) error {
 	if err != nil {
 		return err
 	}
-	repo, err := git.PlainOpen(repoDir)
+	lock, err := repository.Lock(repoDir)
 	if err != nil {
-		return fmt.Errorf("open dotfiles repository: %w", err)
+		return err
 	}
-	worktree, err := repo.Worktree()
-	if err != nil {
-		return fmt.Errorf("open worktree: %w", err)
+	defer lock.Close()
+	repo := repository.Repo(repoDir)
+	if _, err := repo.Git("rev-parse", "--show-toplevel"); err != nil {
+		return err
 	}
 	root, err := os.OpenRoot(repoDir)
 	if err != nil {
@@ -60,20 +63,27 @@ func runRemove(cmd *cobra.Command, names []string) error {
 	if err != nil {
 		return err
 	}
-	status, err := worktree.Status()
+	status, err := repo.Git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no")
 	if err != nil {
-		return fmt.Errorf("read worktree status: %w", err)
+		return err
 	}
-	index, err := repo.Storer.Index()
+	states := map[string]string{}
+	for _, line := range strings.Split(status, "\x00") {
+		if len(line) > 3 {
+			states[line[3:]] = line[:2]
+		}
+	}
+	index, err := repo.Git("ls-files", "-z")
 	if err != nil {
-		return fmt.Errorf("read Git index: %w", err)
+		return err
 	}
-	tracked := make(map[string]bool, len(index.Entries))
-	for _, entry := range index.Entries {
-		tracked[entry.Name] = true
+	tracked := map[string]bool{}
+	for _, entry := range strings.Split(index, "\x00") {
+		tracked[entry] = true
 	}
+	var deleted []string
 	for _, source := range sources {
-		if err := checkRemovalSource(root, source, tracked[source], status[source]); err != nil {
+		if err := checkRemovalSource(root, source, tracked[source], states[source]); err != nil {
 			return err
 		}
 	}
@@ -86,25 +96,28 @@ func runRemove(cmd *cobra.Command, names []string) error {
 			return fmt.Errorf("remove %q: %w", source, err)
 		}
 		if tracked[source] {
-			if _, err := worktree.Add(source); err != nil {
-				return fmt.Errorf("stage deletion of %q: %w", source, err)
-			}
+			deleted = append(deleted, source)
 		}
 		if err := pruneEmptyParents(root, path.Dir(source)); err != nil {
 			return err
 		}
 	}
 
+	if len(deleted) > 0 {
+		if _, err := repo.Git(append([]string{"add", "-u", "--"}, deleted...)...); err != nil {
+			return err
+		}
+	}
 	for _, name := range names {
 		delete(cfg.Package, name)
 	}
 	if err := manifest.SavePackages(repoDir, cfg); err != nil {
 		return err
 	}
-	if _, err := worktree.Add(packagesFileName); err != nil {
+	if _, err := repo.Git("add", "--", packagesFileName); err != nil {
 		return fmt.Errorf("manifest saved but staging failed; stage %s before committing: %w", packagesFileName, err)
 	}
-	cmd.Println("Package removal staged. Commit when ready.")
+	cmd.Println("Package removal staged. Run dotloom sync to pin, then dotloom apply to deploy.")
 	return nil
 }
 
@@ -149,7 +162,7 @@ func removalSources(cfg *manifest.Config, names []string) ([]string, error) {
 	return sources, nil
 }
 
-func checkRemovalSource(root *os.Root, source string, tracked bool, status *git.FileStatus) error {
+func checkRemovalSource(root *os.Root, source string, tracked bool, status string) error {
 	for dir := path.Dir(source); dir != "."; dir = path.Dir(dir) {
 		info, err := root.Lstat(filepath.FromSlash(dir))
 		if errors.Is(err, fs.ErrNotExist) {
@@ -174,12 +187,12 @@ func checkRemovalSource(root *os.Root, source string, tracked bool, status *git.
 			return fmt.Errorf("repository source %q exists but is not in the Git index", source)
 		}
 	}
-	if status != nil {
-		if status.Worktree != git.Unmodified && status.Worktree != git.Deleted {
+	if status != "" {
+		if status[1] != ' ' && status[1] != 'D' {
 			return fmt.Errorf("repository source %q has unstaged changes", source)
 		}
-		switch status.Staging {
-		case git.Unmodified, git.Added, git.Deleted:
+		switch status[0] {
+		case ' ', 'A', 'D':
 		default:
 			return fmt.Errorf("repository source %q has staged changes", source)
 		}

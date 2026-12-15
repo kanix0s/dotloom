@@ -4,15 +4,15 @@ Copyright © 2026 Matt Labrecque <ml@mlabrecque.dev>
 package cmd
 
 import (
-	"dotloom/internal/manifest"
-	"dotloom/internal/settings"
-	"errors"
 	"fmt"
-	"github.com/go-git/go-git/v5"
-	"github.com/spf13/cobra"
-	"log"
 	"os"
 	"path/filepath"
+
+	"dotloom/internal/manifest"
+	"dotloom/internal/repository"
+	"dotloom/internal/settings"
+
+	"github.com/spf13/cobra"
 )
 
 // initCmd represents the init command
@@ -35,6 +35,14 @@ var initCmd = &cobra.Command{
 			return err
 		}
 
+		if err := os.MkdirAll(repoDir, 0755); err != nil {
+			return err
+		}
+		lock, err := repository.Lock(repoDir)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 		if err := buildRepo(repoDir); err != nil {
 			return err
 		}
@@ -69,17 +77,18 @@ func buildRepo(repoDir string) error {
 	if err := os.MkdirAll(repoDir, 0755); err != nil {
 		return fmt.Errorf("could not create repo directory: %w", err)
 	}
-	if _, err := git.PlainInit(repoDir, false); err != nil {
-		if errors.Is(err, git.ErrRepositoryAlreadyExists) {
-			log.Printf("Repository already exists at %s", repoDir)
-		} else {
-			return fmt.Errorf("could not initialize repository: %w", err)
-		}
-	}
-	return nil
+	_, err := repository.Repo(repoDir).Git("init", "-q")
+	return err
 }
 
 func createFiles(repoDir string) error {
+	for _, name := range []string{packagesFileName, "commit_history.toml"} {
+		if _, err := os.Lstat(filepath.Join(repoDir, name)); err == nil {
+			return fmt.Errorf("refusing to overwrite existing %s", name)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
 	pkgs := &manifest.Config{Package: map[string]manifest.Package{}}
 	if err := manifest.SavePackages(repoDir, pkgs); err != nil {
 		return fmt.Errorf("could not write package manifest: %w", err)
